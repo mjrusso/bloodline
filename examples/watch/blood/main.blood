@@ -1,0 +1,41 @@
+/// Reports file changes and watch overflows.
+namespace watch_example
+
+/// How long the program can take to notice a new request.
+priv const WAIT_MS: u64 = 100
+
+pub fn main() fails { bloodline.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let conn = bloodline.Conn.open()?
+        let w = watch.Watch.open(watch.Config.opencode())?
+        let result = try serve(mut conn, mut w)
+        watch.Watch.close(move w)
+        result?
+    }
+}
+
+fn serve(mut conn: bloodline.Conn, mut w: watch.Watch) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { bloodline.Error } {
+    loop {
+        if conn.wait(0)? && !conn.fill()? { return }
+        while conn.buffered()? is .Some(req) {
+            let path = bloodline.text(req.params, "path") ?? ""
+            if req.method == "watch" && w.attach(path) is .Some(id) {
+                conn.reply(req, .Uint(id.to_u64()))?
+            } else {
+                conn.reply_error(req, "watch_failed", path)?
+            }
+        }
+
+        let changes: Vec<watch.Event> = []
+        let _ = w.next_batch(mut changes, WAIT_MS) catch { e => fail .Io("$e") }
+        for change in changes {
+            conn.event(match change.kind {
+                .Create => "create",
+                .Update => "update",
+                .Delete => "delete",
+            }, .Str(change.path.clone()))?
+        }
+        let lost: Vec<watch.Overflow> = []
+        if w.take_overflow(mut lost) > 0 { conn.event("overflow", .Nil)? }
+    }
+}

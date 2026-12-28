@@ -1,0 +1,9 @@
+Package {
+    name: "image_example"
+    entry: "image_example.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Stdio] },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "grep_example"
+    entry: "grep_example.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Stdio] },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
+    ]
+}

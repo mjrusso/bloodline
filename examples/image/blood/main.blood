@@ -1,0 +1,28 @@
+/// Makes PNG thumbnails.
+namespace image_example
+
+pub fn main() fails { bloodline.Error } {
+    provide { std.sys.Host } {
+        let conn = bloodline.Conn.open()?
+        while conn.recv()? is .Some(req) {
+            if req.method != "thumbnail" {
+                conn.reply_error(req, "unknown_method", req.method)?
+                continue
+            }
+            let data = bloodline.bytes(req.params, "data") ?? []
+            let width = bloodline.uint(req.params, "width") ?? 200
+            match (try thumbnail(data, width)) {
+                .Ok(png) => conn.reply(req, .Bin(move png))?,
+                .Err(e) => conn.reply_error(req, "image_error", "$e")?,
+            }
+        }
+    }
+}
+
+/// Scales the image down to `width` pixels, keeping its shape. Never scales it up.
+fn thumbnail(data: [u8], width: u64) -> Vec<u8> fails { image.Error } {
+    let source = image.decode(data, image.Caps.default())?
+    let w = std.num.clamp(width, 1, source.w.to_u64())
+    let h = std.num.max(source.h.to_u64() * w / source.w.to_u64(), 1)
+    image.png_encode(image.resample(source, w.to_u32(), h.to_u32(), .Lanczos)?)?
+}

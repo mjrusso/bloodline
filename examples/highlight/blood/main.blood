@@ -1,0 +1,43 @@
+/// Splits source code into tokens for syntax highlighting.
+namespace highlight_example
+
+pub fn main() fails { bloodline.Error } {
+    provide { std.sys.Host } {
+        let conn = bloodline.Conn.open()?
+        while conn.recv()? is .Some(req) {
+            let code = bloodline.text(req.params, "code") ?? ""
+            let language = bloodline.text(req.params, "language") ?? ""
+            conn.reply(req, highlight(code, language))?
+        }
+    }
+}
+
+/// Returns one list of `[tone, text]` pairs for each line.
+fn highlight(code: str, language: str) -> msgpack.Value {
+    let lexer = syntax.start(language)
+    let lines: Vec<msgpack.Value> = []
+    let spans: Vec<syntax.Span> = []
+    for line in code.lines() {
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let tokens: Vec<msgpack.Value> = []
+        for span in spans {
+            tokens.push(.Array([.Str(tone_name(span.tone)), .Str(line[span.start..span.end].clone())]))
+        }
+        lines.push(.Array(move tokens))
+    }
+    .Array(move lines)
+}
+
+/// The names that highlight.exs has colors for.
+fn tone_name(tone: syntax.Tone) -> str {
+    match tone {
+        .Keyword => "keyword",
+        .StringLit => "string",
+        .Comment => "comment",
+        .Number => "number",
+        .Type => "type",
+        .Function => "function",
+        _ => "other",
+    }
+}

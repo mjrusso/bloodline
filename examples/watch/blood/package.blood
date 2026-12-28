@@ -1,0 +1,10 @@
+Package {
+    name: "watch_example"
+    entry: "watch_example.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Stdio] },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}
