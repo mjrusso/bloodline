@@ -1,0 +1,12 @@
+/_build/
+/deps/
+/doc/
+/tmp/
+/priv/bloodline/
+/.direnv/
+.blood/
+*.ez
+bloodline-*.tar
+erl_crash.dump
+/.nix-mix/
+/.nix-hex/
