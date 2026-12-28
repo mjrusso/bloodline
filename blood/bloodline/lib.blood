@@ -1,0 +1,258 @@
+/// Serves requests from an Elixir `Bloodline` process over stdin and stdout.
+///
+/// Each frame is a big-endian `u32` length and one MessagePack array:
+///
+///     in   [0, id, method, params]   call, which expects one reply
+///     in   [1, method, params]       cast, which expects none
+///     out  [2, id, result]           successful reply
+///     out  [3, id, code, message]    failed reply
+///     out  [4, name, payload]        event
+///     out  [5, version]              sent once, before anything else
+///
+/// IDs are unsigned integers. Methods, event names, error codes and messages are UTF-8 strings.
+/// Stdout carries frames only. Write logs to stderr.
+namespace bloodline
+
+priv const PROTOCOL_VERSION: u64 = 1
+priv const MAX_FRAME_BYTES: u64 = 67_108_864
+// Keep this limit in sync with the caller-side check in lib/bloodline/protocol.ex.
+priv const MAX_NESTING: u32 = 128
+
+priv const TAG_CALL: u64 = 0
+priv const TAG_CAST: u64 = 1
+priv const TAG_REPLY: u64 = 2
+priv const TAG_ERROR: u64 = 3
+priv const TAG_EVENT: u64 = 4
+priv const TAG_HELLO: u64 = 5
+priv const READ_CHUNK_BYTES: u64 = 65_536
+
+/// Why a message wasn't received or sent. After `Encode` and `TooLarge`, nothing was sent and the
+/// program can continue. After the others, it must exit.
+@derive(Eq, Show)
+pub enum Error {
+    Io(str),
+    /// Elixir closed the port while the program was sending.
+    Closed,
+    /// The peer sent something that isn't a Bloodline frame.
+    Protocol(str),
+    /// A reply or event couldn't be encoded.
+    Encode(str),
+    /// An event or error reply exceeds 64 MiB.
+    TooLarge,
+}
+
+/// One call or cast. `id` is `.None` for a cast.
+pub struct Request {
+    pub id: Option<u64>,
+    pub method: str,
+    pub params: msgpack.Value,
+}
+
+pub struct Conn {
+    priv input: std.bytes.Bytes,
+    priv at: u64,
+}
+
+/// Opens the connection and tells Elixir that the program is ready.
+pub fn Conn.open() -> Conn needs { std.sys.Stdio } fails { Error } {
+    let w = msgpack.Writer.new()
+    w.write_array_len(2)
+    w.write_uint64(TAG_HELLO)
+    w.write_uint64(PROTOCOL_VERSION)
+    send(w)?
+    Conn { input: std.bytes.Bytes.new(), at: 0 }
+}
+
+/// Waits for the next request. Returns `.None` when Elixir closes the port. The program must
+/// then exit.
+pub fn Conn.recv(mut c: Conn) -> Option<Request> needs { std.sys.Stdio } fails { Error } {
+    loop {
+        if c.buffered()? is .Some(req) { return .Some(move req) }
+        if !c.fill()? { return .None }
+    }
+}
+
+/// Takes a request that has already been read, without waiting.
+///
+/// A program that polls stdin together with other descriptors must call this until it returns `.None`
+/// before it polls again.
+pub fn Conn.buffered(mut c: Conn) -> Option<Request> fails { Error } {
+    let have = c.input.len() - c.at
+    if have < 4 { return .None }
+    let len = 0u64
+    for i in 0..4u64 { len = (len << 8) | c.input.byte(c.at + i).to_u64() }
+    if len > MAX_FRAME_BYTES { fail .Protocol("frame of $len bytes is too large") }
+    if have - 4 < len { return .None }
+    let start = c.at + 4
+    let req = parse(c.input.view_of()[start..start + len])?
+    c.at = start + len
+    if c.at == c.input.len() {
+        c.input.clear()
+        c.at = 0
+    }
+    .Some(move req)
+}
+
+/// Waits up to `timeout_ms` for stdin to have data or to close, and returns whether it does. Call
+/// `Conn.buffered` first.
+pub fn Conn.wait(c: Conn, timeout_ms: i32) -> bool needs { std.os.Libc } fails { Error } {
+    // `poll` ignores a negative descriptor.
+    c.wait_with(-1, false, timeout_ms)?
+}
+
+/// Also wakes when `fd` is readable, closed, or writable if requested. The return value
+/// reports readiness of stdin only. Check `fd` even when this returns `false`.
+pub fn Conn.wait_with(_c: Conn, fd: i32, writable: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { Error } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let events = if writable { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+    fds.items[1] = std.os.PollFd { fd, events, revents: 0 }
+    let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms)? } catch {
+        std.os.Errno { code } if code == std.os.EINTR => return false,
+        std.os.Errno { code } => fail .Io("poll failed with errno $code"),
+    }
+    ready > 0 && fds.items[0].revents != 0
+}
+
+/// Reads once from stdin. Returns `false` at end of input.
+pub fn Conn.fill(mut c: Conn) -> bool needs { std.sys.Stdio } fails { Error } {
+    let rest = c.input.len() - c.at
+    if c.at > 0 && c.at >= rest {
+        c.input.copy_within(0, c.at, rest)
+        c.input.truncate(rest)
+        c.at = 0
+    }
+    let n = std.sys.Stdio.read_in_max(mut c.input, READ_CHUNK_BYTES) catch { e => fail .Io("$e") }
+    n > 0
+}
+
+/// Answers `req` with `result`, or with a `too_large` error if the reply is larger than 64 MiB. Does
+/// nothing for a cast.
+pub fn Conn.reply(c: Conn, req: Request, result: msgpack.Value) needs { std.sys.Stdio } fails { Error } {
+    let .Some(id) = req.id else { return }
+    let w = msgpack.Writer.new()
+    w.write_array_len(3)
+    w.write_uint64(TAG_REPLY)
+    w.write_uint64(id)
+    w.write_value(result) catch { e => fail .Encode("$e") }
+    send(w) catch {
+        Error.TooLarge => c.reply_error(req, "too_large", "the reply is larger than 64 MiB")?,
+        e => fail e,
+    }
+}
+
+/// Answers `req` with an error, which `Bloodline.call/4` returns as
+/// `{:error, %Bloodline.Error{}}`. Does nothing for a cast.
+pub fn Conn.reply_error(c: Conn, req: Request, code: str, message: str) needs { std.sys.Stdio } fails { Error } {
+    let .Some(id) = req.id else { return }
+    let w = msgpack.Writer.new()
+    w.write_array_len(4)
+    w.write_uint64(TAG_ERROR)
+    w.write_uint64(id)
+    w.write_str(code) catch { e => fail .Encode("$e") }
+    w.write_str(message) catch { e => fail .Encode("$e") }
+    send(w)?
+}
+
+/// Sends an event, which Elixir receives as `{:bloodline, pid, {name, payload}}`.
+pub fn Conn.event(c: Conn, name: str, payload: msgpack.Value) needs { std.sys.Stdio } fails { Error } {
+    let w = msgpack.Writer.new()
+    w.write_array_len(3)
+    w.write_uint64(TAG_EVENT)
+    w.write_str(name) catch { e => fail .Encode("$e") }
+    w.write_value(payload) catch { e => fail .Encode("$e") }
+    send(w)?
+}
+
+/// The string at `key` in a map.
+pub fn text(params: msgpack.Value, key: str) -> Option<str> {
+    let v = params.get_view(key) ?? return .None
+    let s = v.as_str_view() ?? return .None
+    .Some(s.to_owned())
+}
+
+/// The bytes at `key` in a map, sent as either a string or a binary.
+pub fn bytes(params: msgpack.Value, key: str) -> Option<Vec<u8>> {
+    let v = params.get_view(key) ?? return .None
+    match v {
+        .Str(s) => .Some(std.bytes.of_str(s)),
+        .Bin(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+/// The non-negative integer at `key` in a map.
+pub fn uint(params: msgpack.Value, key: str) -> Option<u64> {
+    let v = params.get_view(key) ?? return .None
+    v.as_u64()
+}
+
+/// The integer at `key` in a map.
+pub fn int(params: msgpack.Value, key: str) -> Option<i64> {
+    let v = params.get_view(key) ?? return .None
+    v.as_i64()
+}
+
+/// The boolean at `key` in a map.
+pub fn flag(params: msgpack.Value, key: str) -> Option<bool> {
+    let v = params.get_view(key) ?? return .None
+    v.as_bool()
+}
+
+/// The strings in the array at `key` in a map. `.None` if any item isn't a string.
+pub fn texts(params: msgpack.Value, key: str) -> Option<Vec<str>> {
+    let v = params.get_view(key) ?? return .None
+    let .Array(items) = v else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        let s = item.as_str_view() ?? return .None
+        out.push(s.to_owned())
+    }
+    .Some(move out)
+}
+
+/// A map entry with a string key.
+pub fn entry(key: str, move value: msgpack.Value) -> msgpack.Entry {
+    msgpack.Entry { key: .Str(key.clone()), value: move value }
+}
+
+priv fn send(w: msgpack.Writer) needs { std.sys.Stdio } fails { Error } {
+    let len = w.len()
+    if len > MAX_FRAME_BYTES { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(len + 4)
+    out.push_u32_be(len.to_u32())
+    out.push_bytes(w.view_of())
+    let open = std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch { e => fail .Io("$e") }
+    if !open { fail .Closed }
+}
+
+/// Allows requests of any size that fits in a frame. The defaults of `msgpack` are lower.
+priv fn decode_options() -> msgpack.Options {
+    let max = MAX_FRAME_BYTES.to_u32()
+    msgpack.Options {
+        max_bytes: MAX_FRAME_BYTES,
+        max_elements: max,
+        // The frame is an array too.
+        max_depth: MAX_NESTING + 1,
+        max_array_len: max,
+        max_map_len: max,
+        max_string_bytes: max,
+        max_binary_bytes: max,
+        max_ext_bytes: max,
+    }
+}
+
+priv fn parse(frame: [u8]) -> Request fails { Error } {
+    let root = msgpack.decode_value_with(frame, decode_options()) catch { e => fail .Protocol("$e") }
+    let .Array(items) = move root else { fail .Protocol("frame isn't an array") }
+    let tag = if items.len() > 0 { items[0].as_u64() } else { Option<u64>.None }
+    let (id, first) = match tag {
+        .Some(t) if t == TAG_CALL && items.len() == 4 => (items[1].as_u64(), 2u64),
+        .Some(t) if t == TAG_CAST && items.len() == 3 => (Option<u64>.None, 1u64),
+        _ => fail .Protocol("unknown frame"),
+    }
+    if first == 2 && id is .None { fail .Protocol("call without an id") }
+    let method = items[first].as_str_view() ?? fail .Protocol("method isn't a string")
+    let name = method.to_owned()
+    let params = items.pop() catch { NotFound { .. } => fail .Protocol("frame is empty") }
+    Request { id, method: move name, params: move params }
+}

@@ -1,0 +1,22 @@
+namespace echo
+
+pub fn main() fails { bloodline.Error } {
+    provide { std.sys.Host } {
+        let conn = bloodline.Conn.open()?
+        while conn.recv()? is .Some(req) {
+            match req.method {
+                "echo" => conn.reply(req, req.params)?,
+                "notify" => {
+                    conn.event("notified", req.params)?
+                    conn.reply(req, .Nil)?
+                },
+                "divide" => {
+                    let a = bloodline.int(req.params, "a") ?? 0
+                    let b = bloodline.int(req.params, "b") ?? 0
+                    conn.reply(req, msgpack.Value.from_i64(a / b))?
+                },
+                _ => conn.reply_error(req, "unknown_method", req.method)?,
+            }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+/// The Blood side of Bloodline: a request loop over stdin and stdout.
+Package {
+    name: "bloodline"
+    caps: [.Stdio]
+    deps: [Dep { name: "msgpack", source: .Blood }]
+}
