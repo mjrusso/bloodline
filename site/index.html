@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bloodline</title>
+    <link rel="icon" href="data:," />
+    <meta name="description" content="Run Blood programs from Elixir." />
+    <style>
+      :root {
+        background: #fdf7e8;
+        color: #251a16;
+        font-family: system-ui, sans-serif;
+        font-size: 106.25%;
+        line-height: 1.6;
+      }
+
+      body {
+        max-width: 46rem;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 2rem;
+      }
+
+      h1 {
+        margin: 0 0 1.75rem;
+      }
+
+      h1 img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      h2 {
+        margin: 1.5rem 0 0.5rem;
+        font-size: 1.15rem;
+      }
+
+      pre {
+        margin: 0.5rem 0 1.25rem;
+        padding: 0.75rem;
+        background: #f4ead9;
+        overflow-x: auto;
+        font-size: clamp(12px, 3.6vw, 0.9rem);
+        line-height: 1.5;
+        tab-size: 2;
+      }
+
+      @media (max-width: 26rem) {
+        pre {
+          margin-inline: -1rem;
+          padding-inline: 0.625rem;
+        }
+      }
+
+      ul {
+        margin: 0;
+        padding-left: 1.25rem;
+      }
+
+      li {
+        margin: 0.3rem 0;
+      }
+
+      a {
+        color: #9c1420;
+        text-underline-offset: 0.16em;
+      }
+
+      a:hover {
+        color: #5f3563;
+      }
+
+      a:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 3px;
+      }
+
+      ::selection {
+        background: #9c1420;
+        color: #fff;
+      }
+
+      footer {
+        margin-top: 2.5rem;
+        padding-top: 1.25rem;
+        border-top: 1px solid #e0cda6;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1><img src="assets/bloodline.png" width="1280" height="640" alt="Bloodline" /></h1>
+
+      <p>
+        Bloodline lets you run <a href="https://blood-lang.org">Blood</a> programs
+        from Elixir. When you build your application,
+        <a href="https://hexdocs.pm/mix/Mix.html">Mix</a> (Elixir’s build tool)
+        compiles your Blood programs alongside your Elixir code.
+      </p>
+      <p>
+        Each Blood program runs in its own operating system process. Your Elixir
+        application can send requests, receive replies and listen for events.
+        If a Blood program crashes, the Erlang virtual machine (the BEAM) keeps
+        running. An Elixir supervisor can restart the program.
+      </p>
+
+      <h2>Example</h2>
+      <p>
+        Suppose you’ve written a Blood program called <code>shout</code> that
+        adds an exclamation mark to a message. Here’s how to start it, send a
+        request and stop it from Elixir.
+      </p>
+      <pre><code>{:ok, pid} =
+  Bloodline.start_link({:my_app, :shout})
+
+message = %{text: "hello"}
+{:ok, "hello!"} =
+  Bloodline.call(pid, :shout, message)
+
+:ok = Bloodline.stop(pid)</code></pre>
+
+      <p>
+        On the Blood side, the program opens a connection to Elixir and waits
+        for requests. For each request, it reads the <code>text</code> field
+        and sends back a reply.
+      </p>
+      <pre><code>namespace shout
+
+pub fn main() fails { bloodline.Error } {
+  provide { std.sys.Host } {
+    let conn = bloodline.Conn.open()?
+    while conn.recv()? is .Some(req) {
+      let text = bloodline.text(
+        req.params, "text",
+      ) ?? ""
+      conn.reply(req, .Str("$text!"))?
+    }
+  }
+}</code></pre>
+
+      <h2>When to use Bloodline</h2>
+      <p>
+        Use Bloodline when you want to run a Blood program independently of
+        the BEAM. It’s a good fit for long-running tasks, programs that send
+        events, or work you want to isolate in case of a crash.
+      </p>
+      <p>
+        <strong>Only run programs you trust.</strong> Blood programs run with
+        the same operating system permissions as your Elixir application.
+      </p>
+      <p>
+        If you want to call Blood functions directly inside the BEAM,
+        use <a href="https://mjrusso.github.io/bloodlet/">Bloodlet</a>.
+      </p>
+
+      <h2>More examples</h2>
+      <p>
+        Bloodline includes a <a href="https://github.com/mjrusso/bloodline#built-in-terminal-emulator">terminal emulator</a>.
+        You can start a shell, send it keystrokes and read the screen as text or HTML.
+      </p>
+      <p>
+        See how to <a href="https://github.com/mjrusso/bloodline/tree/main/examples/watch">watch for file changes</a>,
+        <a href="https://github.com/mjrusso/bloodline/tree/main/examples/grep">stream search results</a>,
+        <a href="https://github.com/mjrusso/bloodline/tree/main/examples/image">generate thumbnails</a>
+        or <a href="https://github.com/mjrusso/bloodline/tree/main/examples/highlight">highlight source code</a>.
+      </p>
+
+      <h2>Getting started</h2>
+      <p>
+        Bloodline is tested on Linux and Macs with Apple silicon. Blood is
+        pre-alpha, so use the version listed in the installation instructions.
+      </p>
+      <ul>
+        <li><a href="https://github.com/mjrusso/bloodline#installation">Install Bloodline</a></li>
+        <li><a href="https://github.com/mjrusso/bloodline#your-first-blood-program">Build and run the <code>shout</code> example</a></li>
+        <li><a href="https://github.com/mjrusso/bloodline#building-with-nix">Build with Nix</a></li>
+      </ul>
+
+      <p>
+        <a href="https://hex.pm/packages/bloodline">Hex package</a> ·
+        <a href="https://hexdocs.pm/bloodline/">Documentation</a> ·
+        <a href="https://github.com/mjrusso/bloodline">Source on GitHub</a>
+      </p>
+    </main>
+    <footer>
+      Copyright &copy; 2026 <a href="https://mjrusso.com">Michael Russo</a>.
+      Licensed under the
+      <a href="https://github.com/mjrusso/bloodline/blob/main/LICENSE">Apache License 2.0</a>.
+    </footer>
+  </body>
+</html>
