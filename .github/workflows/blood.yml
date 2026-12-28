@@ -1,0 +1,94 @@
+name: Update Blood
+
+# Check blood-nix daily for a newer Blood release. Reuse an existing branch
+# for that version so a retry preserves manual fixes.
+#
+# This needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository's Actions settings.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-blood
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@91f6a0f59e94dfb2cfed0f4000f36a68ead1d20c # v31.11.4
+        with:
+          github_access_token: ${{ github.token }}
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+      - run: nix develop .#ci -c just update-blood
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # blood-nix can change between Blood releases.
+          if git diff --quiet workspace.blood; then exit; fi
+
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          branch="automation/blood/$version"
+          workflow=bloodline.yml
+          prior=$(gh pr list --state all --base main --head "$branch" \
+            --json state,author,isCrossRepository,headRefOid,url |
+            jq -c 'map(select(.isCrossRepository == false)) | first // empty')
+          if [ -n "$prior" ]; then
+            if ! jq -e '.state == "OPEN" and .author.login == "app/github-actions"' <<< "$prior" > /dev/null; then
+              exit 0
+            fi
+
+            # A previous attempt may have opened the pull request but failed to start CI.
+            sha=$(jq -r .headRefOid <<< "$prior")
+            runs=$(gh run list --workflow "$workflow" --branch "$branch" --commit "$sha" \
+              --limit 1 --json databaseId --jq 'length')
+            if [ "$runs" != 0 ]; then exit 0; fi
+            url=$(jq -r .url <<< "$prior")
+          else
+            gh auth setup-git
+            existing=$(git ls-remote --heads origin "refs/heads/$branch")
+            if [ -z "$existing" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git switch -c "$branch"
+              git commit -am "Update Blood to $version"
+              git push origin "$branch"
+            else
+              echo "Opening a pull request for the existing $branch branch"
+            fi
+
+            release="https://github.com/anomalyco/blood/releases"
+            url=$(gh pr create --base main --head "$branch" --title "Update Blood to $version" \
+              --body "[Release notes]($release/tag/v$version) · [UPGRADE.md]($release/download/v$version/UPGRADE.md) · [API changes]($release/download/v$version/api-diff.txt)")
+          fi
+
+          # GitHub doesn't start workflows for pull requests opened with this token.
+          gh workflow run "$workflow" --ref "$branch"
+
+          gh pr list --state open --base main --json number,headRefName,isCrossRepository,author |
+            jq -r --arg version "$version" '
+              def parts: split(".") | map(tonumber);
+              .[]
+              | select(.isCrossRepository == false and .author.login == "app/github-actions")
+              | select(.headRefName | test("^automation/blood/[0-9]+[.][0-9]+[.][0-9]+$"))
+              | select((.headRefName | split("/") | last | parts) < ($version | parts))
+              | .number
+            ' |
+            while read -r number; do
+              gh pr close "$number" --comment "Superseded by $url. The branch is still there."
+            done
