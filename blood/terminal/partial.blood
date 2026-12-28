@@ -1,0 +1,45 @@
+/// A VT snapshot ends with the bytes needed to resume an incomplete character or escape
+/// sequence.
+namespace bloodline.terminal
+
+priv const ESC: u8 = 0x1B
+priv const MAX_PARTIAL: u64 = 1_048_576
+
+struct Partial { priv kept: std.bytes.Bytes }
+
+fn Partial.new() -> Partial { Partial { kept: std.bytes.Bytes.new() } }
+
+fn Partial.view_of(p: Partial) -> [u8] { p.kept.view_of() }
+
+/// Call after feeding `data` to the emulator so `parser` reflects the end of this chunk.
+fn Partial.update(mut p: Partial, parser: vt.Parser, data: [u8]) {
+    if (parser.state is .Ground) && parser.utf8_need == 0 { return p.kept.clear() }
+    let start = partial_start(data, parser.state)
+    if start is .Some(_) { p.kept.clear() }
+    if start is .None && p.kept.len() == 0 { return }
+    let tail = data[start ?? 0..data.len()]
+    if p.kept.len() + tail.len() > MAX_PARTIAL { return p.kept.clear() }
+
+    // ESC and CSI execute controls immediately. The snapshot already includes their effects.
+    for b in tail {
+        if b < 0x20 && b != ESC && p.kept.len() > 0 && p.kept.byte(0) == ESC {
+            if p.kept.len() == 1 || p.kept.byte(1) == '[' || p.kept.byte(1) < 0x30 { continue }
+        }
+        p.kept.push_byte(b)
+    }
+}
+
+/// Search only the new chunk. The sequence may have started in an earlier chunk.
+fn partial_start(data: [u8], state: vt.ParserState) -> Option<u64> {
+    let i = data.len()
+    if i > 0 && (state is .DcsEsc | .SosPmApcEsc) { i -= 1 }
+    while i > 0 {
+        i -= 1
+        if state is .Ground {
+            if data[i] >= 0xC0 { return .Some(i) }
+        } else if data[i] == ESC {
+            return .Some(i)
+        }
+    }
+    .None
+}

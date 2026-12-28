@@ -1,0 +1,108 @@
+namespace bloodline.terminal
+
+/// How often to check whether the child has exited. If its own children keep the PTY open, `poll`
+/// doesn't report the exit.
+priv const EXIT_CHECK_MS: i32 = 250
+/// How often to check after the PTY has closed, when the child is usually about to exit.
+priv const CLOSED_CHECK_MS: i32 = 20
+/// Stop draining the PTY once we have read this many bytes after the child exits.
+priv const MAX_LAST_OUTPUT: u64 = 131_072
+
+struct Child {
+    pub pty: pty.Pty,
+    pub input: Input,
+    pub open: bool,
+}
+
+fn spawn(command: str, p: msgpack.Value, size: vt.GridSize) -> Child needs { pty.PtySys, std.os.Libc } fails { Refused } {
+    let args = need(bloodline.texts(p, "args"), "args")?
+    let cwd = optional_text(p, "cd")? ?? ""
+    let env = environment(p)?
+    let child = pty.Pty.spawn(command, args, pty.SpawnOptions { cwd, env: move env, size: win_size(size) }) catch { e => fail spawn_failed("$e") }
+    if child.wait_handle().as_raw_fd() is .Some(fd) {
+        let failed: Option<i32> = try {
+            std.os.fcntl_nonblocking(fd, true)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        if failed is .Some(code) {
+            let _ = child.kill_and_close()
+            fail spawn_failed("${std.sys.io_of(code, command)}")
+        }
+    }
+    Child { pty: move child, input: Input.new(), open: true }
+}
+
+fn spawn_failed(message: str) -> Refused { Refused { code: "spawn_failed", message: message.clone() } }
+
+fn close_child(move child: Option<Child>) needs { std.os.Libc, pty.PtySys } {
+    if move child is .Some(c) {
+        let Child { pty: process, .. } = move c
+        let _ = process.kill_and_close()
+    }
+}
+
+@derive(Copy)
+enum Turn { Disconnected, Output, Exited(pty.ExitStatus), Idle }
+
+fn Child.exchange(mut c: Child, mut conn: bloodline.Conn, mut output: std.bytes.Bytes) -> Turn needs { std.sys.Stdio, std.os.Libc, pty.PtySys } fails { bloodline.Error } {
+    output.clear()
+    c.input.write_to(mut c.pty)
+
+    let ready = if c.open {
+        let fd = c.pty.wait_handle().as_raw_fd() ?? -1
+        conn.wait_with(fd, c.input.len() > 0, EXIT_CHECK_MS)?
+    } else {
+        conn.wait(CLOSED_CHECK_MS)?
+    }
+    if ready && !conn.fill()? { return .Disconnected }
+
+    if c.pty.try_wait() is .Some(status) {
+        // The PTY can still have output from before the exit. The limit is for background processes,
+        // which could keep printing forever.
+        while c.open && output.len() < MAX_LAST_OUTPUT && read_output(mut c.pty, mut output, mut c.open) {}
+        return .Exited(status)
+    }
+    if c.open && read_output(mut c.pty, mut output, mut c.open) { .Output } else { .Idle }
+}
+
+fn read_output(mut child: pty.Pty, mut output: std.bytes.Bytes, mut open: bool) -> bool needs { std.os.Libc, pty.PtySys } {
+    let n = try { child.read_within(mut output, std.time.millis(0))? } catch {
+        std.sys.IoError { kind, .. } if (kind is .TimedOut) || (kind is .WouldBlock) => return false,
+        std.sys.IoError { .. } => 0,
+    }
+    open = n > 0
+    open
+}
+
+@derive(Copy)
+enum Admission { Accepted, Full, Stopped }
+
+fn admit(mut s: Session, data: [u8]) -> Admission {
+    let .Some(child) = move s.child else { s.child = .None; return .Stopped }
+    let accepted = child.input.push(data)
+    s.child = .Some(move child)
+    if accepted { .Accepted } else { .Full }
+}
+
+fn queue(mut s: Session, data: [u8]) fails { Refused } {
+    match admit(mut s, data) {
+        .Accepted => {},
+        .Stopped => fail not_running(),
+        .Full => fail Refused { code: "input_full", message: "the input queue would exceed 4 MiB" },
+    }
+}
+
+fn send_signal(mut s: Session, sig: pty.Signal) needs { pty.PtySys } fails { Refused } {
+    let .Some(child) = move s.child else { s.child = .None; fail not_running() }
+    let result = try child.pty.signal(sig)
+    s.child = .Some(move child)
+    if result is .Err(e) { fail Refused { code: "pty_error", message: "$e" } }
+}
+
+fn Child.resize(c: Child, size: vt.GridSize) needs { pty.PtySys } fails { Refused } {
+    c.pty.resize(win_size(size)) catch { e => fail Refused { code: "pty_error", message: "$e" } }
+}
+
+fn not_running() -> Refused { Refused { code: "not_running", message: "no command is running" } }

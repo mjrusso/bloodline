@@ -1,0 +1,39 @@
+/// Input waiting to be written to the PTY.
+namespace bloodline.terminal
+
+priv const MAX_QUEUED_INPUT: u64 = 4_194_304
+priv const WRITE_BYTES: u64 = 65_536
+
+struct Input {
+    priv bytes: std.bytes.Bytes,
+    /// Number of bytes already written.
+    priv sent: u64,
+}
+
+fn Input.new() -> Input { Input { bytes: std.bytes.Bytes.new(), sent: 0 } }
+
+fn Input.len(i: Input) -> u64 { i.bytes.len() - i.sent }
+
+fn Input.push(mut i: Input, data: [u8]) -> bool {
+    if i.len() + data.len() > MAX_QUEUED_INPUT { return false }
+    i.bytes.push_bytes(data)
+    true
+}
+
+/// Writes queued input until the PTY would block. Other write errors discard the remaining input.
+fn Input.write_to(mut i: Input, mut child: pty.Pty) needs { std.os.Libc, pty.PtySys } {
+    while i.len() > 0 {
+        let end = i.sent + std.num.min(i.len(), WRITE_BYTES)
+        i.sent += try { child.write_some(i.bytes.view_of()[i.sent..end])? } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return,
+            std.sys.IoError { .. } => i.len(),
+        }
+        // Moving the remaining bytes after every short write would make draining the queue quadratic.
+        let rest = i.len()
+        if i.sent >= rest {
+            i.bytes.copy_within(0, i.sent, rest)
+            i.bytes.truncate(rest)
+            i.sent = 0
+        }
+    }
+}

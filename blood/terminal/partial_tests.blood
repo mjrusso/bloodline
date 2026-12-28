@@ -1,0 +1,40 @@
+namespace bloodline.terminal
+
+fn kept(parts: Vec<str>) -> str {
+    let term = vt.Terminal.with_config(vt.Config.new(3, 20))
+    let partial = Partial.new()
+    for part in parts {
+        let data = std.bytes.of_str(part)
+        term.feed(data)
+        partial.update(term.parser, data)
+    }
+    std.text.from_utf8_lossy(partial.view_of())
+}
+
+test "keeps nothing after finished sequences" {
+    assert kept(["ab\x1b[31mc"]) == ""
+    assert kept(["ab\x1b[3", "1mc"]) == ""
+}
+
+test "keeps the start of an unfinished sequence" {
+    assert kept(["ab\x1b"]) == "\x1b"
+    assert kept(["ab\x1b[1m\x1b[3"]) == "\x1b[3"
+    assert kept(["ab\x1b]2;ti", "tle"]) == "\x1b]2;title"
+}
+
+test "keeps strings that contain an ESC from their start" {
+    assert kept(["ab\x1bP1$$r0\x1b"]) == "\x1bP1$$r0\x1b"
+    assert kept(["ab\x1b_Gx\x1b"]) == "\x1b_Gx\x1b"
+}
+
+test "keeps no part of a sequence that is too long" {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..MAX_PARTIAL { long.push_str("x") }
+    assert kept(["\x1b]2;", std.text.from_utf8_lossy(long.view_of()), "tail"]) == ""
+}
+
+test "executed controls are absent from the continuation" {
+    assert kept(["abc\x1b[3", "\x08"]) == "\x1b[3"
+    assert kept(["\x1b\x07", "[1\x09"]) == "\x1b[1"
+    assert kept(["\x1bP1$$r0", "\x1b"]) == "\x1bP1$$r0\x1b"
+}

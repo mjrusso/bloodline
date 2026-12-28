@@ -1,0 +1,233 @@
+/// Conversions between MessagePack values and the types of `vt` and `pty`.
+namespace bloodline.terminal
+
+/// Why a request failed. Bloodline.Terminal raises `bad_argument` as an ArgumentError.
+struct Refused { pub code: str, pub message: str }
+
+fn unknown(what: str, name: str) -> Refused { Refused { code: "bad_argument", message: "unknown $what: $name" } }
+
+fn need<T>(move value: Option<T>, name: str) -> T fails { Refused } {
+    match move value {
+        .Some(v) => move v,
+        .None => fail invalid(name),
+    }
+}
+
+fn invalid(name: str) -> Refused { Refused { code: "bad_argument", message: "invalid or missing $name" } }
+
+/// The string at `name`, or `.None` if it is nil.
+fn optional_text(p: msgpack.Value, name: str) -> Option<str> fails { Refused } {
+    if p.get_view(name) is .Some(v) { if v is .Nil { return .None } }
+    .Some(need(bloodline.text(p, name), name)?)
+}
+
+fn grid_size(p: msgpack.Value) -> vt.GridSize fails { Refused } {
+    vt.GridSize { rows: dimension(p, "rows")?, cols: dimension(p, "cols")? }
+}
+
+/// The kernel stores each dimension of a PTY in 16 bits.
+fn dimension(p: msgpack.Value, name: str) -> u64 fails { Refused } {
+    let n = need(bloodline.uint(p, name), name)?
+    if n == 0 || n > 65_535 { fail invalid(name) }
+    n
+}
+
+fn win_size(size: vt.GridSize) -> pty.WinSize { pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }
+
+/// The variables to set, or to unset if the value is nil.
+fn environment(p: msgpack.Value) -> pty.EnvPolicy fails { Refused } {
+    let env = p.get_view("env") ?? fail invalid("env")
+    let .Map(entries) = env else { fail invalid("env") }
+    let set: Vec<(str, str)> = []
+    let unset: Vec<str> = []
+    if env.get_view("TERM") is .None { set.push(("TERM", "xterm-256color")) }
+    if env.get_view("COLORTERM") is .None { set.push(("COLORTERM", "truecolor")) }
+    for e in entries {
+        let name = e.key.as_str_view() ?? fail invalid("env")
+        match e.value {
+            .Str(value) => set.push((name.to_owned(), value.clone())),
+            .Nil => unset.push(name.to_owned()),
+            _ => fail invalid("env"),
+        }
+    }
+    .Overlay { set: move set, unset: move unset }
+}
+
+fn bin(data: [u8]) -> msgpack.Value {
+    let v: Vec<u8> = []
+    v.push_bytes(data)
+    .Bin(move v)
+}
+
+fn exit_value(status: pty.ExitStatus) -> msgpack.Value {
+    match status {
+        .Exited(code) => .Map([bloodline.entry("code", .Uint(code.to_u64()))]),
+        .Signaled(sig) => .Map([bloodline.entry("signal", .Uint(sig.to_u64()))]),
+        .Unknown => .Map([]),
+    }
+}
+
+/// The names that the program status protocol uses.
+fn program_state(state: vt.ProgramState) -> str {
+    match state {
+        .Idle => "idle",
+        .Working => "working",
+        .Done => "done",
+        .Waiting => "blocked",
+        .Failed => "error",
+        .Clear => "clear",
+    }
+}
+
+fn mods(p: msgpack.Value) -> vt.KeyMods fails { Refused } {
+    let m = vt.KeyMods { shift: false, alt: false, ctrl: false, super_key: false }
+    for name in need(bloodline.texts(p, "mods"), "mods")? {
+        match name {
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            "ctrl" => m.ctrl = true,
+            "super" => m.super_key = true,
+            _ => fail unknown("modifier", name),
+        }
+    }
+    m
+}
+
+fn key_event(p: msgpack.Value) -> vt.KeyEvent fails { Refused } {
+    let name = need(bloodline.text(p, "key"), "key")?
+    let m = mods(p)?
+    let named: Option<vt.Key> = match name {
+        "enter" => .Some(.Enter),
+        "tab" => .Some(.Tab),
+        "backspace" => .Some(.Backspace),
+        "escape" => .Some(.Escape),
+        "insert" => .Some(.Insert),
+        "delete" => .Some(.Delete),
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        "home" => .Some(.Home),
+        "end" => .Some(.End),
+        "page_up" => .Some(.PageUp),
+        "page_down" => .Some(.PageDown),
+        _ => .None,
+    }
+    if named is .Some(key) { return vt.KeyEvent { key, mods: m } }
+    if name.is_empty() { fail unknown("key", name) }
+    let first = std.text.decode_char(name, 0)
+    if first.len == name.len() {
+        let text = if m.ctrl || m.alt || m.super_key { "" } else { name.clone() }
+        return vt.KeyEvent { key: .Char(first.c), mods: m, text }
+    }
+    if name.starts_with("f") {
+        let n = std.num.parse_u64(name[1..name.len()]) ?? 0
+        if n >= 1 && n <= 35 { return vt.KeyEvent { key: .F(n.to_u8()), mods: m } }
+    }
+    fail unknown("key", name)
+}
+
+fn mouse_event(p: msgpack.Value) -> vt.MouseEvent fails { Refused } {
+    let button = need(bloodline.text(p, "button"), "button")?
+    let action = need(bloodline.text(p, "action"), "action")?
+    vt.MouseEvent {
+        button: match button {
+            "left" => .Left,
+            "middle" => .Middle,
+            "right" => .Right,
+            "wheel_up" => .WheelUp,
+            "wheel_down" => .WheelDown,
+            "none" => .None,
+            _ => fail unknown("button", button),
+        },
+        action: match action {
+            "press" => .Press,
+            "release" => .Release,
+            "move" => .Move,
+            _ => fail unknown("action", action),
+        },
+        mods: mods(p)?,
+        col: need(bloodline.uint(p, "col"), "col")?,
+        row: need(bloodline.uint(p, "row"), "row")?,
+    }
+}
+
+fn scroll_target(p: msgpack.Value) -> vt.ScrollTarget fails { Refused } {
+    if bloodline.int(p, "by") is .Some(lines) { return .Delta(lines) }
+    let to = need(bloodline.text(p, "to"), "to")?
+    match to {
+        "top" => .Top,
+        "bottom" => .Bottom,
+        _ => fail unknown("scroll position", to),
+    }
+}
+
+fn signal(p: msgpack.Value) -> pty.Signal fails { Refused } {
+    let name = need(bloodline.text(p, "signal"), "signal")?
+    match name {
+        "hup" => .Hangup,
+        "int" => .Interrupt,
+        "quit" => .Quit,
+        "term" => .Terminate,
+        "kill" => .Kill,
+        _ => fail unknown("signal", name),
+    }
+}
+
+fn color_value(c: vt.Color) -> msgpack.Value {
+    match c {
+        .Default => .Nil,
+        .Indexed(i) => .Uint(i.to_u64()),
+        .Rgb { r, g, b } => .Array([.Uint(r.to_u64()), .Uint(g.to_u64()), .Uint(b.to_u64())]),
+    }
+}
+
+/// Encodes the viewport compactly. `Bloodline.Terminal.screen/1` documents the decoded form.
+///
+///     line        [runs, backgrounds]
+///     run         [col, text, fg, bg, attribute bits, underline]
+///     background  [first col, end col, color]
+fn screen_value(t: vt.Terminal) -> msgpack.Value {
+    let snap = t.snapshot()
+    let lines: Vec<msgpack.Value> = []
+    for row in snap.rows {
+        let runs: Vec<msgpack.Value> = []
+        for run in row.runs {
+            runs.push(.Array([
+                .Uint(run.start_col),
+                .Str(run.text.clone()),
+                color_value(run.style.fg()),
+                color_value(run.style.bg()),
+                .Uint(run.style.attrs.to_u64()),
+                .Uint(run.style.underline().to_u64()),
+            ]))
+        }
+        let backgrounds: Vec<msgpack.Value> = []
+        for span in row.bg_spans {
+            backgrounds.push(.Array([.Uint(span.start_col), .Uint(span.end_col), color_value(span.color)]))
+        }
+        lines.push(.Array([.Array(move runs), .Array(move backgrounds)]))
+    }
+    let cursor: msgpack.Value = match snap.cursor {
+        .Visible { row, col, shape, blink } => .Map([
+            bloodline.entry("row", .Uint(row)),
+            bloodline.entry("col", .Uint(col)),
+            bloodline.entry("shape", .Str(match shape {
+                .Block => "block",
+                .Underline => "underline",
+                .Bar => "bar",
+            })),
+            bloodline.entry("blink", .Bool(blink)),
+        ]),
+        .Hidden | .ScrolledAway => .Nil,
+    }
+    .Map([
+        bloodline.entry("rows", .Uint(snap.size.rows)),
+        bloodline.entry("cols", .Uint(snap.size.cols)),
+        bloodline.entry("alternate", .Bool(t.is_alt_screen())),
+        bloodline.entry("scrollback", .Uint(snap.scroll.scrollback_len)),
+        bloodline.entry("scroll_offset", .Uint(snap.scroll.viewport_offset)),
+        bloodline.entry("cursor", move cursor),
+        bloodline.entry("lines", .Array(move lines)),
+    ])
+}

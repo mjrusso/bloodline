@@ -1,0 +1,195 @@
+namespace bloodline.terminal
+
+priv const READ_BYTES: u64 = 65_536
+
+struct Session {
+    pub term: vt.Terminal,
+    /// The command, until it exits.
+    pub child: Option<Child>,
+    /// Whether to send the command's output to Elixir too.
+    pub output: bool,
+    pub partial: Partial,
+    /// Whether we have sent `changed` since the last screen read.
+    pub announced: bool = false,
+}
+
+pub fn main() fails { bloodline.Error } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        serve() catch {
+            // Stopping a terminal while its command prints is normal.
+            bloodline.Error.Closed => return,
+            e => fail e,
+        }
+    }
+}
+
+fn serve() needs { std.sys.Stdio, std.os.Libc, pty.PtySys } fails { bloodline.Error } {
+    let conn = bloodline.Conn.open()?
+    // Elixir sends `start` before anything else.
+    let .Some(req) = conn.recv()? else { return }
+    let s = start(req.params) catch { Refused { code, message } => return conn.reply_error(req, code, message)? }
+    let done = try run(mut conn, req, mut s)
+    let Session { child, .. } = move s
+    close_child(move child)
+    done?
+}
+
+fn start(p: msgpack.Value) -> Session needs { std.os.Libc, pty.PtySys } fails { Refused } {
+    let size = grid_size(p)?
+    let lines = need(bloodline.uint(p, "scrollback"), "scrollback")?
+    let output = need(bloodline.flag(p, "output"), "output")?
+    let config = vt.Config.new(size.rows, size.cols)
+    config.scrollback = if lines == 0 { .Disabled } else { .Lines(lines) }
+    let child: Option<Child> = match optional_text(p, "command")? {
+        .Some(command) => .Some(spawn(command, p, size)?),
+        .None => .None,
+    }
+    Session {
+        term: vt.Terminal.with_config(config),
+        child: move child,
+        output,
+        partial: Partial.new(),
+    }
+}
+
+/// Answers `start`, then serves requests until Elixir closes the port. While the command runs, also
+/// moves bytes between the PTY and the emulator.
+fn run(mut conn: bloodline.Conn, start: bloodline.Request, mut s: Session) needs { std.sys.Stdio, std.os.Libc, pty.PtySys } fails { bloodline.Error } {
+    conn.reply(start, .Nil)?
+    let output = std.bytes.Bytes.with_capacity(READ_BYTES)
+    loop {
+        while conn.buffered()? is .Some(req) {
+            let result = handle(conn, mut s, req) catch {
+                Refused { code, message } => {
+                    conn.reply_error(req, code, message)?
+                    continue
+                },
+                _ => ?,
+            }
+            conn.reply(req, result)?
+        }
+        match move s.child {
+            .None => {
+                s.child = .None
+                if !conn.fill()? { return }
+            },
+            .Some(child) => {
+                let turn = try child.exchange(mut conn, mut output)
+                s.child = .Some(move child)
+                match turn? {
+                    .Disconnected => return,
+                    .Output => take_output(conn, mut s, output.view_of())?,
+                    .Exited(status) => {
+                        if output.len() > 0 { take_output(conn, mut s, output.view_of())? }
+                        close_child(std.mem.replace<Option<Child>>(mut s.child, .None))
+                        conn.event("exit", exit_value(status))?
+                    },
+                    .Idle => {},
+                }
+            },
+        }
+    }
+}
+
+fn take_output(conn: bloodline.Conn, mut s: Session, output: [u8]) needs { std.sys.Stdio } fails { bloodline.Error } {
+    if s.output { conn.event("output", bin(output))? }
+    feed(conn, mut s, output)?
+}
+
+fn feed(conn: bloodline.Conn, mut s: Session, data: [u8]) needs { std.sys.Stdio } fails { bloodline.Error } {
+    s.term.feed(data)
+    s.partial.update(s.term.parser, data)
+    let events: Vec<vt.Event> = []
+    s.term.drain_events(mut events)
+    for ev in events {
+        match ev {
+            .Bell => conn.event("bell", .Nil)?,
+            .Title(title) => conn.event("title", .Str(title.clone()))?,
+            .Cwd(cwd) => conn.event("cwd", .Str(cwd.clone()))?,
+            .Reply(reply) => match admit(mut s, reply.view_of()) {
+                .Stopped => conn.event("reply", bin(reply.view_of()))?,
+                .Accepted | .Full => {},
+            },
+            .OscExt(.Notification { title, body }) => conn.event("notification", .Map([
+                bloodline.entry("title", .Str(title.clone())),
+                bloodline.entry("body", .Str(body.clone())),
+            ]))?,
+            .OscExt(.ProgramStatus { status, .. }) => if status is .Report { state, fields } {
+                let entries: Vec<msgpack.Entry> = []
+                for f in fields { entries.push(bloodline.entry(f.key, .Str(f.value.clone()))) }
+                conn.event("program_status", .Map([
+                    bloodline.entry("state", .Str(program_state(state))),
+                    bloodline.entry("fields", .Map(move entries)),
+                ]))?
+            },
+            _ => {},
+        }
+    }
+    if !s.announced {
+        s.announced = true
+        conn.event("changed", .Nil)?
+    }
+}
+
+fn handle(conn: bloodline.Conn, mut s: Session, req: bloodline.Request) -> msgpack.Value needs { std.sys.Stdio, pty.PtySys } fails { bloodline.Error, Refused } {
+    let p = req.params
+    match req.method {
+        "write" => {
+            let data = need(bloodline.bytes(p, "data"), "data")?
+            queue(mut s, data)?
+        },
+        "paste" => queue(mut s, s.term.encode_paste(need(bloodline.text(p, "text"), "text")?).view_of())?,
+        "focus" => queue(mut s, s.term.encode_focus(need(bloodline.flag(p, "focused"), "focused")?).view_of())?,
+        "key" => queue(mut s, s.term.encode_key(key_event(p)?, .Both).view_of())?,
+        "mouse" => queue(mut s, s.term.encode_mouse(mouse_event(p)?).view_of())?,
+        "feed" => {
+            let data = need(bloodline.bytes(p, "data"), "data")?
+            feed(conn, mut s, data)?
+        },
+        "resize" => {
+            let size = grid_size(p)?
+            if s.child is .Some(c) { c.resize(size)? }
+            s.term.resize(size.rows, size.cols)
+        },
+        "scroll" => s.term.scroll(scroll_target(p)?),
+        "signal" => send_signal(mut s, signal(p)?)?,
+        "pid" => return if s.child is .Some(c) { .Uint(c.pty.process_id().raw().to_u64()) } else { .Nil },
+        "snapshot" => {
+            let contents = snapshot(s, p)?
+            s.announced = false
+            return contents
+        },
+        // Sends the snapshot as an event. Its place among the output events shows what it includes.
+        "request_snapshot" => {
+            let ref = need(bloodline.bytes(p, "ref"), "ref")?
+            let contents = snapshot(s, p)?
+            s.announced = false
+            conn.event("snapshot", .Array([.Bin(move ref), move contents])) catch {
+                bloodline.Error.TooLarge => fail Refused { code: "too_large", message: "the snapshot is larger than 64 MiB" },
+                _ => ?,
+            }
+        },
+        "screen" => {
+            s.announced = false
+            return screen_value(s.term)
+        },
+        _ => fail Refused { code: "unknown_method", message: req.method.clone() },
+    }
+    .Nil
+}
+
+fn snapshot(s: Session, p: msgpack.Value) -> msgpack.Value fails { Refused } {
+    let lines = need(bloodline.uint(p, "scrollback"), "scrollback")?
+    let format = need(bloodline.text(p, "format"), "format")?
+    match format {
+        "plain" => .Str(s.term.format_plain(lines)),
+        "html" => .Str(s.term.format_html(lines)),
+        "vt" => {
+            let data = std.bytes.Bytes.new()
+            data.push_str(s.term.format_vt(lines))
+            data.push_bytes(s.partial.view_of())
+            bin(data.view_of())
+        },
+        _ => fail unknown("format", format),
+    }
+}

@@ -1,0 +1,13 @@
+/// The program that `Bloodline.Terminal` runs: one terminal emulator and, usually, one PTY.
+Package {
+    name: "bloodline.terminal"
+    entry: "bloodline.terminal.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Stdio] },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

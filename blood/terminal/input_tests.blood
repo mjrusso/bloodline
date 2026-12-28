@@ -1,0 +1,10 @@
+namespace bloodline.terminal
+
+test "queued input has a hard limit and never accepts partial replies" {
+    let input = Input.new()
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..65_536u64 { chunk.push_byte(0) }
+    for _ in 0..64u64 { assert input.push(chunk.view_of()) }
+    assert !input.push(std.bytes.of_str("\x1b[0n"))
+    assert input.len() == 4_194_304
+}
