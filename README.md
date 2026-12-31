@@ -1,6 +1,7 @@
 ![Bloodline](site/assets/bloodline.png)
 
 [![Hex][hex-badge]][hex] [![HexDocs][docs-badge]][docs]
+[![BloodPkg](https://bloodpkg.org/badge/mjrusso/bloodline.svg)](https://bloodpkg.org/pkg/mjrusso/bloodline/)
 
 # Bloodline
 
