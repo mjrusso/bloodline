@@ -242,7 +242,7 @@ priv fn decode_options() -> msgpack.Options {
 }
 
 priv fn parse(frame: [u8]) -> Request fails { Error } {
-    let root = msgpack.decode_value_with(frame, decode_options()) catch { e => fail .Protocol("$e") }
+    let root = msgpack.decode_value(frame, decode_options()) catch { e => fail .Protocol("$e") }
     let .Array(items) = move root else { fail .Protocol("frame isn't an array") }
     let tag = if items.len() > 0 { items[0].as_u64() } else { Option<u64>.None }
     let (id, first) = match tag {
