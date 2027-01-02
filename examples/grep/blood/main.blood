@@ -21,11 +21,12 @@ pub fn main() fails { bloodline.Error } {
 /// Sends an event for each matching line and returns the number of matches.
 /// Skips hidden and ignored files, unreadable files and files that aren't valid UTF-8.
 fn search(conn: bloodline.Conn, matcher: regex.Matcher, path: str) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { bloodline.Error } {
-    let files = walk.Walk.new(walk.Options.new([path.clone()]))
+    let files = walk.Walk.new(walk.Options.from_strs([path.clone()]))
     let matches = 0u64
     while files.next() is .Some(entry) {
         if !(entry.kind is .File) { continue }
-        let text = std.sys.Fs.read_text(entry.path) catch {
+        let filename = entry.path.to_str() catch { std.Malformed { .. } => continue }
+        let text = std.sys.Fs.read_text(filename) catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
         }
@@ -35,7 +36,7 @@ fn search(conn: bloodline.Conn, matcher: regex.Matcher, path: str) -> u64 needs 
             if !regex.is_match(matcher, line) { continue }
             matches += 1
             conn.event("match", .Map([
-                bloodline.entry("path", .Str(entry.path.clone())),
+                bloodline.entry("path", .Str(filename.clone())),
                 bloodline.entry("line", .Uint(number)),
                 bloodline.entry("text", .Str(line.clone())),
             ]))?

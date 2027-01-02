@@ -1,5 +1,8 @@
 Package {
     name: "echo"
     entry: "echo.main"
-    deps: [Dep { name: "bloodline", caps: [.Stdio] }]
+    deps: [
+        Dep { name: "bloodline", caps: [.Stdio] },
+        Dep { name: "msgpack", source: .Blood },
+    ]
 }

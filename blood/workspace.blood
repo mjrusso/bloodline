@@ -1,5 +1,5 @@
 /// The workspace that users of the library build. The one in the repository root adds the examples.
 Workspace {
     members: ["bloodline", "terminal"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
 }

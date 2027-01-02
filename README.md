@@ -32,7 +32,7 @@ use without writing any Blood code.
 ## Installation
 
 Bloodline is tested on Linux and Macs with Apple silicon. You need Elixir 1.20 or later,
-a C compiler and `blood` 0.0.25 on your `PATH`.
+a C compiler and `blood` 0.0.28 on your `PATH`.
 
 Blood is still in pre-alpha. To install the supported version, follow the
 [Blood installation instructions](https://github.com/anomalyco/blood#get-started)
@@ -40,8 +40,8 @@ and run the commands below. If you use Nix, see
 [Other installation options](#other-installation-options).
 
 ```sh
-blood toolchain install 0.0.25
-blood toolchain default 0.0.25
+blood toolchain install 0.0.28
+blood toolchain default 0.0.28
 ```
 
 ### Set up your Mix project
